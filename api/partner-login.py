@@ -1,13 +1,17 @@
 """Browser entry point for partner email verification."""
 
 import html
+import csv
+import io
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import logging
 import os
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
-from server.partner_access import SESSION_TTL, request_code, session_email, sign_out, verify_code
+from server.partner_access import audit_admin, audit_records, SESSION_TTL, request_code, session_email, sign_out, verify_code
 
 PATH = "/api/partner-login"
 COOKIE = "__Host-castelo-partner"
@@ -105,6 +109,9 @@ Entre em contato com a equipe de parceria para saber como tornar sua agência pa
 
     def do_GET(self):
         query = urlsplit(self.path).query
+        params = parse_qs(query)
+        if params.get("report") == ["access"]:
+            return self.access_report(params)
         if query != "step=code":
             try:
                 token = self.read_session_cookie()
@@ -119,6 +126,73 @@ Entre em contato com a equipe de parceria para saber como tornar sua agência pa
                 logging.error("Partner session check failed: %s", type(error).__name__)
                 return self.page("O acesso está temporariamente indisponível. Tente novamente.", status=503)
         self.page(code_step=query == "step=code")
+
+    def access_report(self, params):
+        try:
+            email = session_email(self.read_session_cookie())
+            if not email:
+                return self.page("Valide seu acesso para consultar o histórico.", status=401)
+            if not audit_admin(email):
+                return self.page("Este relatório é restrito à administração do portal.", status=403)
+            records = audit_records()
+        except Exception as error:
+            logging.error("Partner access report failed: %s", type(error).__name__)
+            return self.page("O histórico está temporariamente indisponível.", status=503)
+        selected = params.get("email", [""])[0].strip().lower()
+        if selected:
+            records = [r for r in records if r["email"] == selected]
+        labels = {
+            "code_requested": "Código solicitado",
+            "email_not_registered": "E-mail não cadastrado — acesso negado",
+            "code_request_throttled": "Repetição — aguardar um minuto",
+            "email_submission_failed": "Falha no envio ao servidor de e-mail",
+            "email_accepted_by_smtp": "Servidor de e-mail aceitou o envio",
+            "login_verified": "Código validado — entrada autorizada",
+            "code_rejected": "Código inválido ou expirado — entrada negada",
+            "session_return": "Retorno com sessão válida (até um registro por hora)",
+            "signed_out": "Sessão encerrada",
+        }
+        def row(record):
+            date = datetime.fromisoformat(record["timestamp"]).astimezone(ZoneInfo("America/Sao_Paulo"))
+            return [date.strftime("%d/%m/%Y %H:%M:%S"), record["email"],
+                    labels.get(record["event"], record["event"]), record.get("detail", "")]
+        headers = ["Data e hora (São Paulo)", "E-mail informado", "Evento", "Detalhe técnico"]
+        exporting = params.get("format") == ["csv"]
+        if exporting:
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow(headers)
+            for record in records:
+                # Neutralize spreadsheet formulas in untrusted email input.
+                writer.writerow(["'" + v if v.startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else v
+                                 for v in row(record)])
+            body = ("\ufeff" + output.getvalue()).encode("utf-8")
+            content_type = "text/csv; charset=utf-8"
+        else:
+            table = "".join("<tr>" + "".join("<td>" + html.escape(v) + "</td>" for v in row(r)) + "</tr>"
+                            for r in records[:1000])
+            body = ("""<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Histórico de acesso · O Castelo</title>
+<style>body{font:16px/1.6 Arial;margin:32px;color:#102735;background:#f5f2eb}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:10px;border-bottom:1px solid #ccc;overflow-wrap:anywhere}input,button{font:inherit;padding:8px}a{color:inherit}.table{overflow-x:auto}</style>
+<h1>Histórico de acesso</h1><p>Horários de São Paulo. Histórico de até 90 dias, limitado aos 10.000 eventos mais recentes. A tela mostra até 1.000 eventos; o CSV inclui todos os eventos disponíveis.</p>
+<p>O e-mail informado identifica a tentativa; somente “Código validado” comprova sua validação. Aceitação pelo servidor de correio não confirma entrega na caixa. Registros iniciados nesta atualização; não reconstituem tentativas anteriores.</p>
+<form><input type="hidden" name="report" value="access"><label>Filtrar e-mail <input type="email" name="email" value="__FILTER_EMAIL__">
+</label><button>Filtrar</button><button name="format" value="csv">Baixar CSV</button></form>
+<p><a href="/?">Voltar ao portal</a></p><div class="table"><table><thead><tr>""" +
+                    "".join("<th>" + html.escape(v) + "</th>" for v in headers) +
+                    "</tr></thead><tbody>" + (table or '<tr><td colspan="4">Nenhum evento encontrado.</td></tr>') +
+                    "</tbody></table></div></html>").replace("__FILTER_EMAIL__", html.escape(selected, quote=True)).encode("utf-8")
+            content_type = "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        if exporting:
+            self.send_header("Content-Disposition", 'attachment; filename="historico-acessos-castelo.csv"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def read_session_cookie(self):
         cookies = SimpleCookie()
