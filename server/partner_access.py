@@ -97,6 +97,7 @@ def audit_event(email, event, detail=""):
         redis("EVAL", AUDIT_WRITE, 1, AUDIT_KEY, now,
               json.dumps(record, ensure_ascii=False), now - AUDIT_DAYS * 86400,
               AUDIT_DAYS * 86400)
+        print("partner_access_audit " + json.dumps(record, ensure_ascii=False), flush=True)
     except Exception as error:
         # Access must remain available when only history storage fails.
         logging.error("Partner audit persistence failed: %s", type(error).__name__)
