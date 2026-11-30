@@ -1,4 +1,4 @@
-"""Server-side email verification for the partner portal."""
+"""Server-side allowlisted email access and private access history."""
 
 import hashlib
 import hmac
@@ -11,46 +11,8 @@ import re
 import secrets
 from urllib.request import Request, urlopen
 
-from .partner_mail import send_access_code
 
-CODE_TTL = 600
-RESEND_DELAY = 60
-MAX_ATTEMPTS = 5
 SESSION_TTL = 30 * 24 * 60 * 60
-
-# The checks and writes run together, including when requests reach different
-# instances of the serverless function.
-ISSUE = """
-if not redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3], 'NX') then
-  return 0
-end
-redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[4])
-redis.call('DEL', KEYS[3])
-return 1
-"""
-
-VERIFY = """
-local digest = redis.call('GET', KEYS[1])
-if not digest then return 0 end
-if digest ~= ARGV[1] then
-  local attempts = redis.call('INCR', KEYS[2])
-  if attempts == 1 then
-    redis.call('EXPIRE', KEYS[2], redis.call('TTL', KEYS[1]) + 1)
-  end
-  if attempts >= tonumber(ARGV[2]) then redis.call('DEL', KEYS[1], KEYS[2]) end
-  return 0
-end
-redis.call('SET', KEYS[3], ARGV[3], 'EX', ARGV[4])
-redis.call('DEL', KEYS[1], KEYS[2])
-return 1
-"""
-
-CANCEL = """
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  redis.call('DEL', KEYS[1], KEYS[2])
-end
-return 1
-"""
 
 
 def redis(*command):
@@ -130,51 +92,30 @@ def digest(value):
     return hmac.digest(key, value.encode(), "sha256").hex()
 
 
-def storage_keys(email):
-    base = "castelo:partner:" + digest("email:" + email)
-    return base + ":cooldown", base + ":code", base + ":attempts"
-
-
-def request_code(email):
-    """Report whether a code was sent, recently requested, or the address is unregistered."""
-    email = normalize(email)
-    audit_event(email, "code_requested")
-    if not allowed(email):
-        audit_event(email, "email_not_registered")
-        return "unregistered"
-    cooldown, code_key, attempts = storage_keys(email)
-    code = f"{secrets.randbelow(1_000_000):06d}"
-    code_digest = digest(f"code:{email}:{code}")
-    if not redis("EVAL", ISSUE, 3, cooldown, code_key, attempts,
-                 code_digest, code_digest, RESEND_DELAY, CODE_TTL):
-        audit_event(email, "code_request_throttled")
-        return "recent"
-    try:
-        send_access_code(email, code)
-    except Exception as error:
-        audit_event(email, "email_submission_failed", type(error).__name__)
-        redis("EVAL", CANCEL, 2, cooldown, code_key, code_digest)
-        raise
-    audit_event(email, "email_accepted_by_smtp")
-    return "sent"
-
-
 def session_key(token):
     return "castelo:session:" + hashlib.sha256(token.encode()).hexdigest()
 
 
-def verify_code(email, code):
-    """Consume the code and create a session in the same Redis operation."""
+def enter_with_email(email):
+    """Allowlist access requested by Paulo; this does not verify email ownership."""
     email = normalize(email)
-    if not allowed(email) or not re.fullmatch(r"[0-9]{6}", code):
-        audit_event(email, "code_rejected")
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or not allowed(email):
+        audit_event(email, "email_not_registered")
         return None
-    _, code_key, attempts = storage_keys(email)
     token = secrets.token_urlsafe(32)
-    verified = redis("EVAL", VERIFY, 3, code_key, attempts, session_key(token),
-                     digest(f"code:{email}:{code}"), MAX_ATTEMPTS, email, SESSION_TTL)
-    audit_event(email, "login_verified" if verified else "code_rejected")
-    return token if verified else None
+    redis("EVAL", """
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+redis.call('SET', KEYS[2], '1', 'EX', ARGV[3])
+return 1
+""", 2, session_key(token), session_key(token) + ":email-only",
+          email, SESSION_TTL, SESSION_TTL + 3600)
+    audit_event(email, "login_email_only")
+    return token
+
+
+def audit_admin_session(email, token):
+    # A typed admin address must never grant access to private access history.
+    return audit_admin(email) and not redis("EXISTS", session_key(token) + ":email-only")
 
 
 def session_email(token, *, renew=False):
@@ -187,6 +128,7 @@ def session_email(token, *, renew=False):
     if renew and not redis("EXPIRE", key, SESSION_TTL):
         return None
     if renew:
+        redis("EXPIRE", key + ":email-only", SESSION_TTL + 3600)
         try:
             # One return event per email/hour; routine asset requests are excluded.
             if redis("SET", "castelo:audit:return:" + digest("email:" + email),
@@ -200,6 +142,6 @@ def session_email(token, *, renew=False):
 def sign_out(token):
     if re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         email = redis("GET", session_key(token))
-        redis("DEL", session_key(token))
+        redis("DEL", session_key(token), session_key(token) + ":email-only")
         if email:
             audit_event(email, "signed_out")
