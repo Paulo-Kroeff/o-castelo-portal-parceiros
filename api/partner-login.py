@@ -1,4 +1,4 @@
-"""Browser entry point for partner email verification."""
+"""Browser entry point for allowlisted partner email access."""
 
 import html
 import csv
@@ -11,7 +11,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
-from server.partner_access import audit_admin, audit_records, SESSION_TTL, request_code, session_email, sign_out, verify_code
+from server.partner_access import audit_admin_session, audit_records, SESSION_TTL, enter_with_email, session_email, sign_out
 
 PATH = "/api/partner-login"
 COOKIE = "__Host-castelo-partner"
@@ -27,28 +27,16 @@ class handler(BaseHTTPRequestHandler):
             self.send_header("Location", location)
         self.end_headers()
 
-    def page(self, message="", email="", status=200, cookie=None, signed_in=False, code_step=False):
+    def page(self, message="", email="", status=200, cookie=None, signed_in=False):
         escaped_email = html.escape(email, quote=True)
         email_field = f"""<label for="partner-email">E-mail da agência</label>
 <input id="partner-email" name="email" type="email" autocomplete="email"
 required maxlength="254" value="{escaped_email}">"""
         heading = "Acesse o portal"
-        description = "Informe o e-mail cadastrado para receber seu código de acesso."
+        description = "Informe o e-mail cadastrado da sua agência para entrar."
         form = f"""{email_field}
-<button class="button gold" name="action" value="send">Enviar código</button>"""
-        secondary = f"""<a class="text-link" href="{PATH}?step=code">Já tenho um código</a>
-"""
-        if code_step:
-            heading = "Confirme seu e-mail"
-            description = "Use o código de seis dígitos que você recebeu por e-mail."
-            identity_field = f'<input type="hidden" name="email" value="{escaped_email}">' if email else email_field
-            form = f"""{identity_field}
-<label for="partner-code">Código de acesso</label>
-<input id="partner-code" class="partner-code" name="code" inputmode="numeric"
-autocomplete="one-time-code" pattern="[0-9]{{6}}" maxlength="6" required>
-<button class="button gold" name="action" value="verify">Entrar</button>
-<button class="text-link partner-link" name="action" value="send" formnovalidate>Reenviar código</button>"""
-            secondary = f'<a class="text-link" href="{PATH}">Usar outro e-mail</a>'
+<button class="button gold" name="action" value="enter">Entrar no portal</button>"""
+        secondary = ""
         if signed_in:
             heading = "Acesso confirmado"
             description = ""
@@ -112,27 +100,27 @@ Entre em contato com a equipe de parceria para saber como tornar sua agência pa
         params = parse_qs(query)
         if params.get("report") == ["access"]:
             return self.access_report(params)
-        if query != "step=code":
-            try:
-                token = self.read_session_cookie()
-                if session_email(token, renew=True):
-                    if query == "entry=invite":
-                        return self.session_response(303, token, "/#inicio")
-                    return self.page("Sua sessão está ativa.",
-                                     cookie=self.session_cookie(token, SESSION_TTL), signed_in=True)
-            except (ValueError, CookieError):
-                pass
-            except Exception as error:
-                logging.error("Partner session check failed: %s", type(error).__name__)
-                return self.page("O acesso está temporariamente indisponível. Tente novamente.", status=503)
-        self.page(code_step=query == "step=code")
+        try:
+            token = self.read_session_cookie()
+            if session_email(token, renew=True):
+                if query == "entry=invite":
+                    return self.session_response(303, token, "/#inicio")
+                return self.page("Sua sessão está ativa.",
+                                 cookie=self.session_cookie(token, SESSION_TTL), signed_in=True)
+        except (ValueError, CookieError):
+            pass
+        except Exception as error:
+            logging.error("Partner session check failed: %s", type(error).__name__)
+            return self.page("O acesso está temporariamente indisponível. Tente novamente.", status=503)
+        self.page()
 
     def access_report(self, params):
         try:
-            email = session_email(self.read_session_cookie())
+            token = self.read_session_cookie()
+            email = session_email(token)
             if not email:
                 return self.page("Valide seu acesso para consultar o histórico.", status=401)
-            if not audit_admin(email):
+            if not audit_admin_session(email, token):
                 return self.page("Este relatório é restrito à administração do portal.", status=403)
             records = audit_records()
         except Exception as error:
@@ -147,6 +135,7 @@ Entre em contato com a equipe de parceria para saber como tornar sua agência pa
             "code_request_throttled": "Repetição — aguardar um minuto",
             "email_submission_failed": "Falha no envio ao servidor de e-mail",
             "email_accepted_by_smtp": "Servidor de e-mail aceitou o envio",
+            "login_email_only": "Entrada por e-mail autorizado (sem confirmação de identidade)",
             "login_verified": "Código validado — entrada autorizada",
             "code_rejected": "Código inválido ou expirado — entrada negada",
             "session_return": "Retorno com sessão válida (até um registro por hora)",
@@ -175,7 +164,7 @@ Entre em contato com a equipe de parceria para saber como tornar sua agência pa
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Histórico de acesso · O Castelo</title>
 <style>body{font:16px/1.6 Arial;margin:32px;color:#102735;background:#f5f2eb}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:10px;border-bottom:1px solid #ccc;overflow-wrap:anywhere}input,button{font:inherit;padding:8px}a{color:inherit}.table{overflow-x:auto}</style>
 <h1>Histórico de acesso</h1><p>Horários de São Paulo. Histórico de até 90 dias, limitado aos 10.000 eventos mais recentes. A tela mostra até 1.000 eventos; o CSV inclui todos os eventos disponíveis.</p>
-<p>O e-mail informado identifica a tentativa; somente “Código validado” comprova sua validação. Aceitação pelo servidor de correio não confirma entrega na caixa. Registros iniciados nesta atualização; não reconstituem tentativas anteriores.</p>
+<p>O acesso por e-mail autorizado não confirma a identidade de quem digitou. “Código validado” identifica apenas eventos anteriores, da modalidade com código. Aceitação pelo servidor de correio não confirma entrega na caixa. Registros iniciados nesta atualização; não reconstituem tentativas anteriores.</p>
 <form><input type="hidden" name="report" value="access"><label>Filtrar e-mail <input type="email" name="email" value="__FILTER_EMAIL__">
 </label><button>Filtrar</button><button name="format" value="csv">Baixar CSV</button></form>
 <p><a href="/?">Voltar ao portal</a></p><div class="table"><table><thead><tr>""" +
@@ -213,29 +202,19 @@ Entre em contato com a equipe de parceria para saber como tornar sua agência pa
                 raise ValueError
             action = fields.get("action", [""])[0]
             email = fields.get("email", [""])[0].strip()
-            code = fields.get("code", [""])[0].strip()
-            if len(email) > 254 or len(code) > 6:
+            if len(email) > 254:
                 raise ValueError
             token = self.read_session_cookie()
         except (ValueError, CookieError):
             return self.page("Dados inválidos. Confira os campos e tente novamente.", status=400)
 
         try:
-            if action == "send":
-                outcome = request_code(email)
-                if outcome == "unregistered":
+            if action == "enter":
+                new_token = enter_with_email(email)
+                if not new_token:
                     return self.page("Seu e-mail não está cadastrado. Você ainda não tem acesso.",
                                      email, status=403)
-                message = ("Enviamos um código para o seu e-mail. Ele vale por 10 minutos."
-                           if outcome == "sent" else
-                           "Já recebemos um pedido de código para este e-mail. Aguarde um minuto para pedir outro.")
-                return self.page(message, email, code_step=True)
-            if action == "verify":
-                token = verify_code(email, code)
-                if token:
-                    return self.session_response(303, token, "/#inicio")
-                return self.page("Código inválido ou expirado. Confira o código ou solicite outro.",
-                                 email, status=401, code_step=True)
+                return self.session_response(303, new_token, "/#inicio")
             if action == "session":
                 if session_email(token, renew=True):
                     return self.session_response(204, token)
